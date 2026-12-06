@@ -37,6 +37,11 @@ async function readSnapshotBaseBlockHash(path: string): Promise<string> {
   }
 }
 
+// Torrent of utxo-976000.dat from bitcoinknots/bitcoin#444. Used by default so
+// the action works without anyone having to host a 9.5 GB file over HTTPS.
+const defaultSnapshotMagnet =
+  'magnet:?xt=urn:btih:3cf7e4d15841f116856f6f19bf2ac15b1dbae2c3&dn=utxo-976000.dat&xl=9517597408&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce&tr=udp%3A%2F%2Fopen.stealth.si%3A80%2Fannounce&tr=udp%3A%2F%2Ftracker.torrent.eu.org%3A451%2Fannounce&tr=udp%3A%2F%2Fexodus.desync.com%3A6969%2Fannounce'
+
 let assumeutxoSubc: SubContainer<typeof manifest> | null = null
 let assumeutxoPromise: Promise<void> | null = null
 let retriggerActionMetadata: (() => void) | undefined
@@ -46,13 +51,15 @@ const assumeutxoInputSpec = sdk.InputSpec.of({
     name: i18n('UTXO Snapshot URL'),
     description: i18n('URL of UTXO Snapshot to bootstrap bitcoin'),
     required: true,
-    default: null, // @TODO default to a Start9-hosted snapshot once one exists
+    default: defaultSnapshotMagnet,
     placeholder: 'https://example.com/utxo-976000.dat',
     inputmode: 'url',
     patterns: [
       {
-        regex: '^https?://\\S+\\.dat(\\?\\S*)?$',
-        description: i18n('Must be an http(s) URL ending in .dat'),
+        regex: '^(https?://\\S+\\.dat(\\?\\S*)?|magnet:\\?\\S+)$',
+        description: i18n(
+          'Must be an http(s) URL ending in .dat, or a magnet link',
+        ),
       },
     ],
   }),
@@ -122,30 +129,58 @@ export const assumeutxo = sdk.Action.withInput(
           force: true,
         })
 
-        // No overall timeout — a full snapshot legitimately takes hours — so
-        // the speed floor is what bounds a wedged transfer.
-        await assumeutxoSubc.execFail(
-          [
-            'curl',
-            '-fsSL',
-            '--connect-timeout',
-            '30',
-            '--speed-limit',
-            '1024',
-            '--speed-time',
-            '120',
-            '--retry',
-            '5',
-            '--retry-delay',
-            '10',
-            '--continue-at',
-            '-',
-            '-o',
-            snapshotTempFile,
-            input.snapshotUrl.trim(),
-          ],
-          { timeout: null },
-        )
+        const source = input.snapshotUrl.trim()
+        if (source.startsWith('magnet:')) {
+          // Torrent: aria2c writes the file under its own name, so download
+          // into a scratch directory and move the single .dat it produced.
+          // --seed-time=0 stops as soon as the download is complete.
+          await assumeutxoSubc.execFail(
+            [
+              'aria2c',
+              '--dir=/tmp/snap/torrent',
+              '--seed-time=0',
+              '--file-allocation=none',
+              '--bt-stop-timeout=1800',
+              '--summary-interval=0',
+              '--console-log-level=warn',
+              source,
+            ],
+            { timeout: null },
+          )
+          await assumeutxoSubc.execFail(
+            [
+              'sh',
+              '-c',
+              `set -e; n=$(ls /tmp/snap/torrent/*.dat | wc -l); [ "$n" -eq 1 ]; mv /tmp/snap/torrent/*.dat ${snapshotTempFile}; rm -rf /tmp/snap/torrent`,
+            ],
+            { timeout: null },
+          )
+        } else {
+          // No overall timeout — a full snapshot legitimately takes hours — so
+          // the speed floor is what bounds a wedged transfer.
+          await assumeutxoSubc.execFail(
+            [
+              'curl',
+              '-fsSL',
+              '--connect-timeout',
+              '30',
+              '--speed-limit',
+              '1024',
+              '--speed-time',
+              '120',
+              '--retry',
+              '5',
+              '--retry-delay',
+              '10',
+              '--continue-at',
+              '-',
+              '-o',
+              snapshotTempFile,
+              source,
+            ],
+            { timeout: null },
+          )
+        }
 
         const baseBlockHash = await readSnapshotBaseBlockHash(
           `${rootfs}${snapshotTempFile}`,
